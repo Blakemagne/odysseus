@@ -574,7 +574,16 @@ export function _hwfitRenderHw(el, sys) {
       + `<button type="button" class="hwfit-hw-chip-x" data-hw-chip="manual" title="Clear manual hardware" aria-label="Clear">×</button>`
       + `</span>`
     : '';
+  // Unified-memory APU: surface device class + memory bandwidth. On these
+  // parts everything "fits" (one shared pool) and bandwidth sets tok/s, so
+  // this is the chip that actually describes the machine's potential.
+  let unifiedChip = '';
+  if (sys.device_class === 'unified_memory') {
+    const bw = sys.memory_bandwidth_gbs ? ` · ~${esc(String(sys.memory_bandwidth_gbs))} GB/s` : '';
+    unifiedChip = `<span class="hwfit-hw-chip hwfit-hw-chip-unified" title="Unified-memory APU — model size bounded by total RAM, speed by memory bandwidth">APU · unified${bw}</span>`;
+  }
   el.innerHTML = gpuChip
+    + unifiedChip
     + (vram ? chip('vram', vram) : '')
     + chip('ram', ram)
     + chip('cores', cores)
@@ -632,6 +641,33 @@ export function _hwfitRenderHw(el, sys) {
     });
   });
   _wireManualHardwareControls(el);
+  _hwfitRenderAdvisories(sys);
+}
+
+// Render the structured hardware advisories (iGPU-not-visible, RAM-capped,
+// unified-memory potential, …) as a banner under the detected-hardware row.
+// Read-only display of data the /api/hwfit/system endpoint already returns.
+function _hwfitRenderAdvisories(sys) {
+  const hwRow = document.getElementById('hwfit-hw-row');
+  if (!hwRow) return;
+  let box = document.getElementById('hwfit-advisories');
+  const advisories = Array.isArray(sys && sys.advisories) ? sys.advisories : [];
+  if (!advisories.length) { if (box) box.remove(); return; }
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'hwfit-advisories';
+    box.className = 'hwfit-advisories';
+    hwRow.insertAdjacentElement('afterend', box);
+  }
+  const icon = (lvl) => (lvl === 'warning' ? '⚠' : 'ℹ');
+  box.innerHTML = advisories.map((a) => (
+    `<div class="hwfit-advisory hwfit-advisory-${esc(a.level || 'info')}">`
+    + `<span class="hwfit-advisory-icon">${icon(a.level)}</span>`
+    + `<span class="hwfit-advisory-text">`
+    + `<span class="hwfit-advisory-title">${esc(a.title || '')}</span>`
+    + (a.detail ? `<span class="hwfit-advisory-detail">${esc(a.detail)}</span>` : '')
+    + `</span></div>`
+  )).join('');
 }
 
 function _wireManualHardwareControls(el) {
