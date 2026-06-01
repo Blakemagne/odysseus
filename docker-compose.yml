@@ -21,8 +21,13 @@ services:
       # rebuild. The served files are then always the working-tree copy.
       - ./static:/app/static
       # Likewise mount the Python source so backend edits take effect on a
-      # container restart instead of an image rebuild.
+      # container restart instead of an image rebuild. The backend is split
+      # across several top-level packages, so mount each one.
       - ./src:/app/src
+      - ./services:/app/services
+      - ./routes:/app/routes
+      - ./core:/app/core
+      - ./app.py:/app/app.py
     extra_hosts:
       # Lets the container reach local services on the Docker host, including
       # Ollama at http://host.docker.internal:11434.

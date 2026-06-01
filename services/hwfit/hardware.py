@@ -283,6 +283,164 @@ def _get_cpu_count():
     return os.cpu_count() or 1
 
 
+# ── Device classification, memory bandwidth, environment advisories ──
+#
+# The fit model historically assumed "CPU + discrete GPU": a small fast VRAM
+# pool and a large slow RAM pool. Unified-memory APUs (AMD Strix Halo, Apple
+# Silicon, newer Ryzen/Core-Ultra mobile) break that — there is ONE physical
+# memory pool the iGPU shares with the CPU, so model *size* is bounded by total
+# RAM and *speed* is bounded by memory bandwidth, not a VRAM SKU. We classify
+# the device and attach the bandwidth so the ranker (and the UI) can reason in
+# the right model instead of mislabeling an APU as a plain CPU box.
+
+# Approximate unified-memory bandwidth (GB/s), keyed by a CPU/Apple-chip name
+# substring. Discrete-GPU bandwidth lives in fit.GPU_BANDWIDTH (keyed by SKU);
+# this table is specifically for the shared memory bus of APUs/SoCs.
+UNIFIED_MEMORY_BANDWIDTH = {
+    # AMD Strix Halo (Ryzen AI MAX 300 / Radeon 8060S/8050S) — 256-bit LPDDR5X-8000
+    "ryzen ai max": 256,
+    # AMD Strix Point (Ryzen AI 9/7/5 HX/365) — 128-bit LPDDR5X-7500
+    "ryzen ai 9": 128, "ryzen ai 7": 128, "ryzen ai 5": 120,
+    # Apple Silicon — by chip tier (only consulted when the name contains "apple")
+    "m4 max": 546, "m4 pro": 273, "m4": 120,
+    "m3 ultra": 819, "m3 max": 400, "m3 pro": 150, "m3": 100,
+    "m2 ultra": 800, "m2 max": 400, "m2 pro": 200, "m2": 100,
+    "m1 ultra": 800, "m1 max": 400, "m1 pro": 200, "m1": 68,
+}
+
+# CPU-name signatures of unified-memory APUs. A constrained container/VM may not
+# expose the iGPU at all, but the CPU name still passes through /proc/cpuinfo —
+# so we can recognize the machine class and advise correctly regardless.
+_APU_CPU_SIGNATURES = ("ryzen ai max", "ryzen ai 9", "ryzen ai 7", "ryzen ai 5", "apple m")
+
+# Generic system-memory bandwidth fallback (GB/s) for an unrecognized APU/CPU —
+# still far better for predicting decode tok/s than a params-only guess.
+_GENERIC_DDR5_BW = 76.8  # dual-channel DDR5-4800
+
+
+def _lookup_unified_bandwidth(cpu_name):
+    if not cpu_name:
+        return None
+    cn = cpu_name.lower()
+    if "apple" in cn:
+        for key in ("m4 max", "m4 pro", "m3 ultra", "m3 max", "m3 pro",
+                    "m2 ultra", "m2 max", "m2 pro", "m1 ultra", "m1 max", "m1 pro",
+                    "m4", "m3", "m2", "m1"):
+            if key in cn:
+                return UNIFIED_MEMORY_BANDWIDTH[key]
+        return None
+    for key in ("ryzen ai max", "ryzen ai 9", "ryzen ai 7", "ryzen ai 5"):
+        if key in cn:
+            return UNIFIED_MEMORY_BANDWIDTH[key]
+    return None
+
+
+def _detect_environment():
+    """Best-effort: are we inside Docker / WSL, and is a GPU render node present?
+    Uses _read_file/_run so it also reflects the remote host when probing over
+    SSH. Only the host actually being probed is described."""
+    env = {"in_docker": False, "in_wsl": False, "gpu_dev_present": False}
+    cgroup = _read_file("/proc/1/cgroup") or ""
+    env["in_docker"] = (_read_file("/.dockerenv") is not None) or "docker" in cgroup or "containerd" in cgroup
+    env["in_wsl"] = "microsoft" in (_read_file("/proc/version") or "").lower()
+    if _remote_host:
+        out = _run(["ls", "/dev/dri"]) or ""
+        env["gpu_dev_present"] = "render" in out
+    else:
+        try:
+            env["gpu_dev_present"] = any(e.startswith("render") for e in os.listdir("/dev/dri"))
+        except Exception:
+            env["gpu_dev_present"] = False
+    return env
+
+
+def _annotate_device(result, env):
+    """Classify the device (discrete / unified / cpu), attach memory bandwidth,
+    mark GPU accessibility, and build structured advisories. Purely additive —
+    safe to call on any detect result. Does not alter existing fit fields."""
+    if not isinstance(result, dict) or result.get("error"):
+        return result
+    env = env or {}
+    cpu = (result.get("cpu_name") or "").lower()
+    backend = (result.get("backend") or "").lower()
+    has_gpu = bool(result.get("has_gpu"))
+
+    is_apu_cpu = any(sig in cpu for sig in _APU_CPU_SIGNATURES) or "radeon" in cpu
+    unified = bool(result.get("unified_memory")) or is_apu_cpu or backend in ("metal", "mps", "apple")
+
+    if unified:
+        device_class = "unified_memory"
+    elif has_gpu and backend in ("cuda", "rocm"):
+        device_class = "discrete_gpu"
+    elif has_gpu:
+        device_class = "discrete_gpu"
+    else:
+        device_class = "cpu"
+    result["device_class"] = device_class
+    if unified:
+        result["unified_memory"] = True
+
+    bw = _lookup_unified_bandwidth(result.get("cpu_name"))
+    if not bw and device_class in ("unified_memory", "cpu"):
+        bw = _GENERIC_DDR5_BW
+    if bw:
+        result["memory_bandwidth_gbs"] = bw
+
+    result["gpu_accessible"] = bool(has_gpu)
+
+    adv = []
+    in_docker = env.get("in_docker")
+    in_wsl = env.get("in_wsl")
+    gpu_dev = env.get("gpu_dev_present")
+    cpu_disp = result.get("cpu_name") or "This CPU"
+
+    if device_class == "unified_memory" and not has_gpu:
+        where = "this container" if in_docker else ("WSL" if in_wsl else "this environment")
+        result["gpu_accessible"] = False
+        adv.append({
+            "level": "warning",
+            "code": "igpu_not_visible",
+            "title": f"Integrated GPU not visible from {where}",
+            "detail": (
+                f"{cpu_disp} is a unified-memory APU, but its GPU isn't exposed here"
+                + ((" — no /dev/dri device is passed into the container") if in_docker and not gpu_dev else "")
+                + ". In-container serving would be CPU-only. For full GPU speed, serve with a "
+                "native app (LM Studio / Ollama) and point Odysseus at its endpoint, or pass "
+                "the GPU through to the container."
+            ),
+        })
+
+    if (in_wsl or in_docker) and result.get("total_ram_gb"):
+        adv.append({
+            "level": "info",
+            "code": "ram_may_be_capped",
+            "title": "Detected memory may be lower than the physical machine",
+            "detail": (
+                f"Only {result['total_ram_gb']} GB is visible here. WSL2/containers commonly "
+                "expose a fraction of host RAM, and an APU's VRAM carveout is reserved "
+                "separately. Use the manual hardware override to model the real machine."
+            ),
+        })
+
+    if device_class == "unified_memory" and result.get("memory_bandwidth_gbs"):
+        bwv = result["memory_bandwidth_gbs"]
+        adv.append({
+            "level": "info",
+            "code": "unified_potential",
+            "title": f"Unified-memory APU (~{bwv:g} GB/s)",
+            "detail": (
+                "Model size is bounded by total RAM (not a small VRAM pool) and speed by "
+                f"memory bandwidth (~{bwv:g} GB/s). Larger models fit but run slower — choose "
+                "the size for your target tok/s. Prefer the Vulkan backend for AMD iGPUs; "
+                "ROCm on these parts (esp. in a container) is still immature."
+            ),
+        })
+
+    if adv:
+        result["advisories"] = adv
+    return result
+
+
 def _detect_windows():
     """Detect Windows hardware in a single SSH call using PowerShell."""
     # Single PowerShell command that gathers all hardware info at once
@@ -387,6 +545,9 @@ def detect_system(host="", ssh_port="", platform="", fresh=False):
     if _remote_platform == "windows" and _remote_host:
         result = _detect_windows()
         if result:
+            # Windows host: classify by CPU/GPU name + bandwidth. Skip the
+            # Linux env probe (Docker/WSL/dri checks don't apply over there).
+            result = _annotate_device(result, {})
             _remote_host = None
             _remote_platform = None
             _cache_by_host[cache_key] = (now, result)
@@ -450,6 +611,10 @@ def detect_system(host="", ssh_port="", platform="", fresh=False):
             # of the misleading "No GPU".
             "gpu_error": _last_gpu_error,
         }
+
+    # Classify the device + attach bandwidth/advisories while we still know
+    # whether this was a remote probe (env detection follows _remote_host).
+    result = _annotate_device(result, _detect_environment())
 
     _remote_host = None
     _remote_platform = None
