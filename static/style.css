@@ -19761,9 +19761,15 @@ body.gallery-selecting .gallery-dl-btn,
   border-left-color: color-mix(in srgb, var(--accent) 60%, transparent);
 }
 .hwfit-advisory-icon { flex-shrink: 0; opacity: 0.85; }
-.hwfit-advisory-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.hwfit-advisory-text { display: flex; flex-direction: column; gap: 1px; min-width: 0; flex: 1; }
 .hwfit-advisory-title { font-weight: 600; }
 .hwfit-advisory-detail { opacity: 0.75; }
+.hwfit-advisory-x {
+  appearance: none; -webkit-appearance: none; background: none; border: 0;
+  color: inherit; font: inherit; cursor: pointer; flex-shrink: 0;
+  opacity: 0.5; padding: 0 2px; line-height: 1; align-self: flex-start;
+}
+.hwfit-advisory-x:hover { opacity: 1; }
 
 .hwfit-hw-chip button,
 .hwfit-hw-chip-dismiss,

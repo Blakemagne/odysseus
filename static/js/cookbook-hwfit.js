@@ -561,6 +561,11 @@ export function _hwfitRenderHw(el, sys) {
             + `</span>`
           );
         })();
+  } else if (sys.device_class === 'unified_memory') {
+    // On a unified-memory APU there's no discrete GPU by design — the iGPU
+    // shares system RAM. "No GPU" reads as a defect, so suppress it; the
+    // accent APU chip below carries the real story.
+    gpuChip = '';
   } else {
     gpuChip = chip('gpu', 'No GPU');
   }
@@ -580,7 +585,11 @@ export function _hwfitRenderHw(el, sys) {
   let unifiedChip = '';
   if (sys.device_class === 'unified_memory') {
     const bw = sys.memory_bandwidth_gbs ? ` · ~${esc(String(sys.memory_bandwidth_gbs))} GB/s` : '';
-    unifiedChip = `<span class="hwfit-hw-chip hwfit-hw-chip-unified" title="Unified-memory APU — model size bounded by total RAM, speed by memory bandwidth">APU · unified${bw}</span>`;
+    // Same two-part chip markup as the others (row + inner toggle span) so the
+    // typography/baseline match — it's a status chip, so no × / no handlers.
+    unifiedChip = `<span class="hwfit-hw-chip hwfit-hw-chip-row hwfit-hw-chip-unified">`
+      + `<span class="hwfit-hw-chip-toggle" title="Unified-memory APU — model size bounded by total RAM, speed by memory bandwidth">APU · unified${bw}</span>`
+      + `</span>`;
   }
   el.innerHTML = gpuChip
     + unifiedChip
@@ -644,14 +653,27 @@ export function _hwfitRenderHw(el, sys) {
   _hwfitRenderAdvisories(sys);
 }
 
+// Dismissed advisories persist by their stable `code` so a dismissed hint
+// stays gone across rescans / reloads (until the user clears site storage).
+const _DISMISSED_ADV_KEY = 'hwfit_dismissed_advisories_v1';
+function _loadDismissedAdvisories() {
+  try { return new Set(JSON.parse(localStorage.getItem(_DISMISSED_ADV_KEY) || '[]')); }
+  catch { return new Set(); }
+}
+function _saveDismissedAdvisories(set) {
+  try { localStorage.setItem(_DISMISSED_ADV_KEY, JSON.stringify([...set])); } catch {}
+}
+
 // Render the structured hardware advisories (iGPU-not-visible, RAM-capped,
-// unified-memory potential, …) as a banner under the detected-hardware row.
-// Read-only display of data the /api/hwfit/system endpoint already returns.
+// unified-memory potential, …) as a dismissable banner under the detected-
+// hardware row. Read-only display of data /api/hwfit/system already returns.
 function _hwfitRenderAdvisories(sys) {
   const hwRow = document.getElementById('hwfit-hw-row');
   if (!hwRow) return;
   let box = document.getElementById('hwfit-advisories');
-  const advisories = Array.isArray(sys && sys.advisories) ? sys.advisories : [];
+  const dismissed = _loadDismissedAdvisories();
+  const advisories = (Array.isArray(sys && sys.advisories) ? sys.advisories : [])
+    .filter((a) => !dismissed.has(a.code));
   if (!advisories.length) { if (box) box.remove(); return; }
   if (!box) {
     box = document.createElement('div');
@@ -661,13 +683,25 @@ function _hwfitRenderAdvisories(sys) {
   }
   const icon = (lvl) => (lvl === 'warning' ? '⚠' : 'ℹ');
   box.innerHTML = advisories.map((a) => (
-    `<div class="hwfit-advisory hwfit-advisory-${esc(a.level || 'info')}">`
+    `<div class="hwfit-advisory hwfit-advisory-${esc(a.level || 'info')}" data-adv-code="${esc(a.code || '')}">`
     + `<span class="hwfit-advisory-icon">${icon(a.level)}</span>`
     + `<span class="hwfit-advisory-text">`
     + `<span class="hwfit-advisory-title">${esc(a.title || '')}</span>`
     + (a.detail ? `<span class="hwfit-advisory-detail">${esc(a.detail)}</span>` : '')
-    + `</span></div>`
+    + `</span>`
+    + `<button type="button" class="hwfit-advisory-x" title="Dismiss" aria-label="Dismiss">×</button>`
+    + `</div>`
   )).join('');
+  box.querySelectorAll('.hwfit-advisory-x').forEach((btn) => {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const row = btn.closest('.hwfit-advisory');
+      const code = row?.dataset.advCode;
+      if (code) { const d = _loadDismissedAdvisories(); d.add(code); _saveDismissedAdvisories(d); }
+      row?.remove();
+      if (!box.querySelector('.hwfit-advisory')) box.remove();
+    });
+  });
 }
 
 function _wireManualHardwareControls(el) {
