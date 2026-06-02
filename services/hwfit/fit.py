@@ -63,10 +63,17 @@ def _estimate_speed(model, quant, run_mode, system):
     """Estimate tok/s. Uses active params for MoE (only active experts run per token)."""
     pb = _active_params_b(model)
     is_moe = model.get("is_moe", False)
-    bw = _lookup_bandwidth(system.get("gpu_name"))
+    # Prefer the detected memory bandwidth (set for unified-memory APUs by
+    # hardware detection); fall back to the discrete-GPU SKU table.
+    bw = system.get("memory_bandwidth_gbs") or _lookup_bandwidth(system.get("gpu_name"))
     backend = system.get("backend", "cpu_x86")
+    # On a unified-memory APU the iGPU/CPU run at the shared memory bandwidth
+    # regardless of the "cpu_only" run mode, so use the bandwidth model there
+    # too — otherwise an A3B MoE on a 256 GB/s part is mis-estimated as a slow
+    # CPU box (the flat ~28 t/s fallback the user saw).
+    unified = system.get("device_class") == "unified_memory"
 
-    if bw and run_mode in ("gpu", "cpu_offload"):
+    if bw and (run_mode in ("gpu", "cpu_offload") or unified):
         bpp = QUANT_BYTES_PER_PARAM.get(quant, 0.5)
         model_gb = pb * bpp
         if model_gb <= 0:
