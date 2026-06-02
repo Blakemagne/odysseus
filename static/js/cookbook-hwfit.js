@@ -195,7 +195,7 @@ const _SCAN_CACHE_TTL = 6 * 3600 * 1000; // 6 h — hardware rarely changes
 function _manualHwState() {
   try {
     const s = JSON.parse(localStorage.getItem(_MANUAL_HW_KEY) || '{}');
-    if (s && (s.mode === 'gpu' || s.mode === 'ram')) return s;
+    if (s && (s.mode === 'gpu' || s.mode === 'ram' || s.mode === 'apu')) return s;
   } catch {}
   return null;
 }
@@ -216,6 +216,7 @@ function _manualHwParams() {
     manual_vram_gb: s.mode === 'gpu' ? String(s.vramGb || 8) : '',
     manual_ram_gb: s.ramGb ? String(s.ramGb) : '',
     manual_backend: s.mode === 'gpu' ? (s.backend || 'cuda') : '',
+    manual_bandwidth_gbs: s.mode === 'apu' ? String(s.bandwidthGbs || 256) : '',
   };
 }
 
@@ -242,6 +243,7 @@ function _manualHwLabel(s) {
   // phrased as plain "X GB" instead of additive "+X GB" so the user
   // sees the simulated TOTAL, not an addition.
   const ram = s.ramGb ? ` · ${s.ramGb} GB RAM` : '';
+  if (s.mode === 'apu') return `APU: ${s.ramGb || 0} GB unified · ~${s.bandwidthGbs || 256} GB/s`;
   if (s.mode === 'ram') return `Manual: ${s.ramGb || 0} GB RAM only`;
   const gpus = `${s.gpuCount || 1} GPU${Number(s.gpuCount || 1) === 1 ? '' : 's'}`;
   return `Manual: ${gpus} · ${s.vramGb || 8} GB VRAM each${ram}`;
@@ -258,6 +260,21 @@ function _manualDisplaySystem(sys, manual) {
   if (manual.ramGb) {
     base.available_ram_gb = Number(manual.ramGb);
     base.total_ram_gb = Number(manual.ramGb);
+  }
+  if (manual.mode === 'apu') {
+    // Unified APU: display as a unified-memory device (RAM = the pool,
+    // bandwidth shown), no discrete-GPU chip. Mirrors the server, which ranks
+    // against the pool as the capacity budget with bandwidth-based speed.
+    base.device_class = 'unified_memory';
+    base.unified_memory = true;
+    base.memory_bandwidth_gbs = Number(manual.bandwidthGbs || 256);
+    base.has_gpu = false;
+    base.gpu_name = null;
+    base.gpu_vram_gb = 0;
+    base.gpu_count = 0;
+    base.backend = 'rocm';
+    if (manual.ramGb) { base.available_ram_gb = base.total_ram_gb = Number(manual.ramGb); }
+    return base;
   }
   if (manual.mode === 'ram') {
     // RAM-only simulation — wipe GPU side so the chip display matches
@@ -721,13 +738,38 @@ function _wireManualHardwareControls(el) {
   if (manual) {
     panel.querySelector('.hwfit-manual-mode').value = manual.mode || 'gpu';
     panel.querySelector('.hwfit-manual-backend').value = manual.backend || 'cuda';
+    if (manual.mode === 'apu') {
+      const bwEl = panel.querySelector('.hwfit-manual-bw');
+      if (bwEl && !bwEl.value) bwEl.value = manual.bandwidthGbs || 256;
+      const ramEl = panel.querySelector('.hwfit-manual-ram');
+      if (ramEl && !ramEl.value && manual.ramGb) ramEl.value = manual.ramGb;
+    }
+  } else {
+    // No override yet — but if we detected a unified-memory APU, default the
+    // simulator to APU mode with the detected bandwidth pre-filled, so the user
+    // only needs to type their real total RAM to unlock the full model range.
+    const sys = window._hwfitSystemCache;
+    if (sys && sys.device_class === 'unified_memory') {
+      const modeEl = panel.querySelector('.hwfit-manual-mode');
+      if (modeEl) modeEl.value = 'apu';
+      const bwEl = panel.querySelector('.hwfit-manual-bw');
+      if (bwEl && !bwEl.value && sys.memory_bandwidth_gbs) bwEl.value = sys.memory_bandwidth_gbs;
+    }
   }
   const syncMode = () => {
-    const isRam = panel.querySelector('.hwfit-manual-mode')?.value === 'ram';
-    panel.querySelector('.hwfit-manual-gpus')?.closest('label')?.style.setProperty('display', isRam ? 'none' : '');
-    panel.querySelector('.hwfit-manual-vram')?.closest('label')?.style.setProperty('display', isRam ? 'none' : '');
+    const mode = panel.querySelector('.hwfit-manual-mode')?.value || 'gpu';
+    const isGpu = mode === 'gpu';
+    const isApu = mode === 'apu';
+    // GPUs + VRAM-per-GPU + backend belong to the discrete-GPU simulator only.
+    panel.querySelector('.hwfit-manual-gpus')?.closest('label')?.style.setProperty('display', isGpu ? '' : 'none');
+    panel.querySelector('.hwfit-manual-vram')?.closest('label')?.style.setProperty('display', isGpu ? '' : 'none');
     const backend = panel.querySelector('.hwfit-manual-backend');
-    if (backend) backend.style.display = isRam ? 'none' : '';
+    if (backend) backend.style.display = isGpu ? '' : 'none';
+    // Bandwidth belongs to the unified-APU mode only.
+    panel.querySelector('.hwfit-manual-bw-label')?.style.setProperty('display', isApu ? '' : 'none');
+    // The RAM field doubles as the unified pool size in APU mode — relabel it.
+    const ramLbl = panel.querySelector('.hwfit-manual-ram')?.closest('label');
+    if (ramLbl && ramLbl.childNodes[0]) ramLbl.childNodes[0].nodeValue = isApu ? 'Unified RAM' : 'Total RAM';
   };
   if (!btn._hwfitManualBound) {
     btn._hwfitManualBound = true;
@@ -749,7 +791,8 @@ function _wireManualHardwareControls(el) {
       const vramGb = _manualNumber(panel.querySelector('.hwfit-manual-vram')?.value, 8);
       const ramGb = _manualOptionalNumber(panel.querySelector('.hwfit-manual-ram')?.value);
       const backend = panel.querySelector('.hwfit-manual-backend')?.value || 'cuda';
-      const manual = { mode, gpuCount, vramGb, ramGb, backend };
+      const bandwidthGbs = _manualNumber(panel.querySelector('.hwfit-manual-bw')?.value, 256);
+      const manual = { mode, gpuCount, vramGb, ramGb, backend, bandwidthGbs };
       _saveManualHwState(manual);
       _resetGpuToggleState();
       _hwfitCache = null;

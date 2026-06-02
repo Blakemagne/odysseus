@@ -6,7 +6,7 @@ from fastapi import APIRouter
 def setup_hwfit_routes():
     router = APIRouter(prefix="/api/hwfit", tags=["hwfit"])
 
-    def _apply_manual_hardware(system, manual_mode="", manual_gpu_count="", manual_vram_gb="", manual_ram_gb="", manual_backend=""):
+    def _apply_manual_hardware(system, manual_mode="", manual_gpu_count="", manual_vram_gb="", manual_ram_gb="", manual_backend="", manual_bandwidth_gbs=""):
         """Manual hardware is a "what if I had this setup" simulator —
         REPLACES the detected hardware entirely instead of adding to it.
 
@@ -17,7 +17,7 @@ def setup_hwfit_routes():
         — exactly the "cap stuck at detected level" bug the user hit.
         """
         manual_mode = (manual_mode or "").lower()
-        if manual_mode not in {"gpu", "ram"}:
+        if manual_mode not in {"gpu", "ram", "apu"}:
             return system
 
         try:
@@ -31,6 +31,39 @@ def setup_hwfit_routes():
             system["available_ram_gb"] = round(override_ram_gb, 1)
             system["total_ram_gb"] = round(override_ram_gb, 1)
         system["manual_hardware"] = True
+
+        if manual_mode == "apu":
+            # Unified-memory APU (Strix Halo, Apple Silicon, …): one shared pool
+            # the iGPU addresses, so model capacity = total unified memory and
+            # speed = memory bandwidth. Model it as a single "GPU" whose VRAM IS
+            # the unified pool — that lets the ranker surface the full model
+            # range (70B+) at bandwidth-based speeds, instead of capping at the
+            # little RAM a WSL2/container probe can see.
+            pool = override_ram_gb or float(system.get("total_ram_gb") or 0) or 64.0
+            pool = round(max(1.0, pool), 1)
+            try:
+                bw = float(manual_bandwidth_gbs) if manual_bandwidth_gbs else 0
+            except ValueError:
+                bw = 0
+            bw = bw or float(system.get("memory_bandwidth_gbs") or 0) or 256.0
+            gpu_name = "Unified APU (simulated)"
+            system["has_gpu"] = True
+            system["gpu_name"] = gpu_name
+            system["gpu_vram_gb"] = pool
+            system["gpu_count"] = 1
+            system["gpus"] = [{"index": 0, "name": gpu_name, "vram_gb": pool}]
+            system["gpu_groups"] = [{
+                "name": gpu_name, "vram_each": pool, "count": 1,
+                "indices": [0], "vram_total": pool,
+            }]
+            system["homogeneous"] = True
+            system["backend"] = "rocm"
+            system["device_class"] = "unified_memory"
+            system["unified_memory"] = True
+            system["memory_bandwidth_gbs"] = round(bw, 1)
+            system["available_ram_gb"] = pool
+            system["total_ram_gb"] = pool
+            return system
 
         if manual_mode == "ram":
             # RAM-only simulation — wipe GPU entirely so the ranker uses
@@ -90,7 +123,7 @@ def setup_hwfit_routes():
         return detect_system(host=host, ssh_port=ssh_port, platform=platform, fresh=fresh)
 
     @router.get("/models")
-    def get_models(use_case: str = "", sort: str = "score", limit: int = 50, search: str = "", host: str = "", quant: str = "", gpu_count: str = "", gpu_group: str = "", ssh_port: str = "", platform: str = "", fresh: bool = False, manual_mode: str = "", manual_gpu_count: str = "", manual_vram_gb: str = "", manual_ram_gb: str = "", manual_backend: str = "", ignore_detected_gpu: bool = False, ignore_detected_ram: bool = False):
+    def get_models(use_case: str = "", sort: str = "score", limit: int = 50, search: str = "", host: str = "", quant: str = "", gpu_count: str = "", gpu_group: str = "", ssh_port: str = "", platform: str = "", fresh: bool = False, manual_mode: str = "", manual_gpu_count: str = "", manual_vram_gb: str = "", manual_ram_gb: str = "", manual_backend: str = "", manual_bandwidth_gbs: str = "", ignore_detected_gpu: bool = False, ignore_detected_ram: bool = False):
         """Rank LLM models against detected hardware and return scored results.
         gpu_count: override GPU count (0 = CPU only, 1-N = simulate N GPUs of the
             active group). gpu_group: index into system.gpu_groups (the homogeneous
@@ -121,7 +154,7 @@ def setup_hwfit_routes():
             system["available_ram_gb"] = 0
             system["total_ram_gb"] = 0
 
-        system = _apply_manual_hardware(system, manual_mode, manual_gpu_count, manual_vram_gb, manual_ram_gb, manual_backend)
+        system = _apply_manual_hardware(system, manual_mode, manual_gpu_count, manual_vram_gb, manual_ram_gb, manual_backend, manual_bandwidth_gbs)
 
         # Keep the raw detection around so the UI can still show the box's full
         # GPU complement even while we rank against one homogeneous pool.
