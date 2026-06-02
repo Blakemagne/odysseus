@@ -1,5 +1,6 @@
 import os
 import platform
+import re
 import subprocess
 import time
 
@@ -318,6 +319,55 @@ _APU_CPU_SIGNATURES = ("ryzen ai max", "ryzen ai 9", "ryzen ai 7", "ryzen ai 5",
 _GENERIC_DDR5_BW = 76.8  # dual-channel DDR5-4800
 
 
+def _memory_bandwidth_from_dmi():
+    """Compute memory bandwidth (GB/s) and total RAM (GB) from SMBIOS/DMI memory
+    geometry — the universal physics, no chip allowlist:
+
+        bandwidth = speed(MT/s) × Σ(Data Width bits over populated modules) ÷ 8
+
+    e.g. 8 × 32-bit LPDDR5X-8000 → 8000 × 256 ÷ 8 = 256 GB/s. Reads `dmidecode
+    -t memory` (Linux; needs root) via _run, so it also works over SSH. Returns
+    (bandwidth_gbs, total_ram_gb); either may be None if unavailable."""
+    out = _run(["dmidecode", "-t", "memory"])
+    if not out or "Memory Device" not in out:
+        return None, None
+    total_width = 0
+    total_gb = 0.0
+    speed = 0
+    # dmidecode prints one block per slot; split on the type header.
+    for blk in out.split("Memory Device")[1:]:
+        size_gb = 0.0
+        dw = 0
+        spd = 0
+        cfg = 0
+        for raw in blk.split("\n"):
+            line = raw.strip()
+            if line.startswith("Size:"):
+                v = line.split(":", 1)[1].strip()
+                m = re.match(r"([\d.]+)\s*(MB|GB|TB)", v, re.I)
+                if m:
+                    n = float(m.group(1))
+                    u = m.group(2).upper()
+                    size_gb = n * (1.0 if u == "GB" else (1 / 1024.0 if u == "MB" else 1024.0))
+            elif line.startswith("Data Width:"):
+                m = re.search(r"(\d+)", line)
+                dw = int(m.group(1)) if m else 0
+            elif line.startswith("Configured Memory Speed:") or line.startswith("Configured Clock Speed:"):
+                m = re.search(r"(\d+)", line)
+                cfg = int(m.group(1)) if m else 0
+            elif line.startswith("Speed:"):
+                m = re.search(r"(\d+)", line)
+                spd = int(m.group(1)) if m else 0
+        if size_gb > 0 and dw > 0:
+            total_width += dw
+            total_gb += size_gb
+            s = cfg or spd
+            if s > speed:
+                speed = s  # assume a uniform clock; take the highest valid rating
+    bw = round(speed * total_width / 8 / 1000.0, 1) if (speed and total_width) else None
+    return bw, (round(total_gb, 1) if total_gb else None)
+
+
 def _lookup_unified_bandwidth(cpu_name):
     if not cpu_name:
         return None
@@ -364,6 +414,8 @@ def _annotate_device(result, env):
     cpu = (result.get("cpu_name") or "").lower()
     backend = (result.get("backend") or "").lower()
     has_gpu = bool(result.get("has_gpu"))
+    # Bandwidth derived from WMI memory geometry by _detect_windows, if any.
+    dmi_bw = result.pop("_dmi_bandwidth_gbs", None)
 
     is_apu_cpu = any(sig in cpu for sig in _APU_CPU_SIGNATURES) or "radeon" in cpu
     unified = bool(result.get("unified_memory")) or is_apu_cpu or backend in ("metal", "mps", "apple")
@@ -380,11 +432,20 @@ def _annotate_device(result, env):
     if unified:
         result["unified_memory"] = True
 
-    bw = _lookup_unified_bandwidth(result.get("cpu_name"))
-    if not bw and device_class in ("unified_memory", "cpu"):
-        bw = _GENERIC_DDR5_BW
-    if bw:
-        result["memory_bandwidth_gbs"] = bw
+    # Memory bandwidth is the decode-speed ceiling for unified-memory and CPU
+    # inference. Only set it for those classes — a DISCRETE GPU's speed comes
+    # from its VRAM bandwidth (fit._estimate_speed's GPU-SKU table), not system
+    # RAM, so leaving it unset there preserves the correct discrete behavior.
+    # Source order, most→least authoritative:
+    #   1. DMI/SMBIOS memory geometry (speed × bus width) — universal, no allowlist
+    #   2. the unified-APU chip-name table (nice when DMI is root-blocked)
+    #   3. a generic DDR5 fallback
+    if device_class in ("unified_memory", "cpu"):
+        bw = dmi_bw or _memory_bandwidth_from_dmi()[0] \
+            or _lookup_unified_bandwidth(result.get("cpu_name")) \
+            or _GENERIC_DDR5_BW
+        if bw:
+            result["memory_bandwidth_gbs"] = round(float(bw), 1)
 
     result["gpu_accessible"] = bool(has_gpu)
 
@@ -453,6 +514,16 @@ def _detect_windows():
         "$r.cpu_name = $cpu.Name; "
         "$r.cpu_cores = (Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum; "
         "$r.arch = $cpu.AddressWidth; "
+        # Memory bandwidth from SMBIOS geometry: speed(MT/s) × Σ(DataWidth bits) ÷ 8.
+        # Universal — no chip allowlist. e.g. 8×32-bit @ 8000 MT/s → 256 GB/s.
+        "try { "
+        "  $mem = Get-CimInstance Win32_PhysicalMemory; "
+        "  if ($mem) { "
+        "    $spd = ($mem | Measure-Object -Property Speed -Maximum).Maximum; "
+        "    $wid = ($mem | Measure-Object -Property DataWidth -Sum).Sum; "
+        "    if ($spd -and $wid) { $r.mem_bw_gbs = [math]::Round($spd * $wid / 8 / 1000, 1) } "
+        "  } "
+        "} catch {}; "
         # GPU detection via nvidia-smi (fastest) or WMI fallback
         "try { "
         "  $nv = nvidia-smi --query-gpu=memory.total,name --format=csv,noheader,nounits 2>$null; "
@@ -495,6 +566,9 @@ def _detect_windows():
             "gpu_vram_gb": d.get("gpu_vram_gb"),
             "gpu_count": d.get("gpu_count", 0),
             "backend": d.get("gpu_backend", "cpu_x86"),
+            # Stashed for _annotate_device, which decides whether to use it
+            # (unified/CPU) or ignore it (discrete GPU uses VRAM bandwidth).
+            "_dmi_bandwidth_gbs": d.get("mem_bw_gbs"),
         }
         # PowerShell only reports aggregate GPU info, not per-card detail, so we
         # can't tell a mixed box from a uniform one here — assume one homogeneous
